@@ -147,6 +147,14 @@ Counters for requests that end early: [cancellations](../../developer-guide/know
 | `dynamo_frontend_model_cancellation_total` | counter | [`request_type`](metric-labels.mdx#metric-specific-labels) | Request cancellations detected by the frontend: client disconnect or stream close. `endpoint` is the API route (`chat_completions`, `completions`, `embeddings`, …); `request_type` is `unary` or `stream`. | |
 | `dynamo_frontend_model_rejection_total` | counter | — | Overload responses surfaced to the client as HTTP 529 by default, for worker-scoped `WorkerOverloaded` and pool-scoped `ResourceExhausted` errors. Router queue rejections also return HTTP 529 but are not counted here; see `dynamo_frontend_router_admission_rejected_total`. | |
 
+### Request Deadlines
+
+A request may state how long its reply may take. Only the robot-policy WebSocket route (`/v1/realtime/robot/openpi`, `endpoint="actions"`) has a deadline today. Set it on the frontend with `--action-deadline-ms` (`DYN_ACTION_DEADLINE_MS`), since robot clients do not state one; a client that does, with `x-dynamo-action-deadline-ms` or `?deadline_ms=` at connect, overrides it for every observation of its connection. Each observation is one request in the [request metrics](#frontend-metrics) above, measured from its arrival to the moment its reply was written to the socket; an observation the connection ended without answering is counted there with `error_type="cancelled"`. The deadline is measured, not enforced: a late reply is still delivered.
+
+| Metric | Type | Labels | Description | Status |
+|---|---|---|---|---|
+| `dynamo_frontend_request_deadline_total` | counter | `model`, `endpoint`, `deadline` | Replies to requests that stated a deadline, by whether the reply met it: `deadline` is `met` or `missed`. Requests that stated none are not counted. | Experimental |
+
 ### Per-Worker Load and Timing Gauges
 
 `dynamo_frontend_worker_*` gauges appear once workers register and begin serving. They live on the frontend's local registry (not component-scoped) and do **not** carry `dynamo_namespace` or `dynamo_component` labels. Frontend-only — not available on the standalone router. Labeled by `worker_id` (the worker's discovery ID in decimal), `dp_rank`, and `worker_type`.

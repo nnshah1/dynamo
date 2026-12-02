@@ -8,7 +8,38 @@ use dynamo_runtime::engine::{AsyncEngine, ResponseStream, async_trait};
 use dynamo_runtime::pipeline::{ManyIn, ManyOut};
 use dynamo_runtime::protocols::annotated::Annotated;
 
+use dynamo_metrics::request::{DEADLINE_MET, DEADLINE_MISSED, RequestType, Status};
+
 use super::*;
+
+fn action_requests(deadline: Option<Duration>) -> ActionRequests {
+    ActionRequests {
+        metrics: Arc::new(Metrics::new()),
+        model: "policy-a".to_string(),
+        session: "robot-1".to_string(),
+        deadline,
+    }
+}
+
+/// `requests_total` for the model on the `actions` endpoint.
+fn completed(metrics: &Metrics, status: &str, error_type: &str) -> u64 {
+    let (status, error_type) = match (status, error_type) {
+        ("success", "none") => (Status::Success, ErrorType::None),
+        ("error", "cancelled") => (Status::Error, ErrorType::Cancelled),
+        other => panic!("unexpected labels {other:?}"),
+    };
+    metrics.get_request_counter(
+        "policy-a",
+        &Endpoint::Actions,
+        &RequestType::Unary,
+        &status,
+        &error_type,
+    )
+}
+
+fn deadline_count(metrics: &Metrics, deadline: &str) -> u64 {
+    metrics.get_request_deadline_count("policy-a", &Endpoint::Actions, deadline)
+}
 
 /// A scripted policy worker: sends a handshake, echoes every binary frame, and
 /// reacts to text commands (`close` closes with a code, `fail` errors, `bye`
@@ -91,10 +122,10 @@ async fn run_relay(
     let scripted = futures::stream::iter(client.into_iter().map(Ok));
     let close = if then_close {
         let mut incoming = scripted;
-        relay(&mut incoming, &mut outgoing, engine).await
+        relay(&mut incoming, &mut outgoing, engine, &action_requests(None)).await
     } else {
         let mut incoming = scripted.chain(futures::stream::pending());
-        relay(&mut incoming, &mut outgoing, engine).await
+        relay(&mut incoming, &mut outgoing, engine, &action_requests(None)).await
     };
     let written = written.lock().unwrap().clone();
     (close, written)
@@ -195,13 +226,129 @@ async fn oversize_message_closes_with_1009_like_the_reference_server() {
         futures::stream::once(async move { Err::<Message, _>(oversize) })
             .chain(futures::stream::pending()),
     );
-    let close = relay(&mut incoming, &mut outgoing, ScriptedWorker::new()).await;
+    let close = relay(
+        &mut incoming,
+        &mut outgoing,
+        ScriptedWorker::new(),
+        &action_requests(None),
+    )
+    .await;
     assert_eq!(
         close_parts(close),
         Some((
             close_code::SIZE,
             "frame exceeds limit of 16777216 bytes".to_string()
         ))
+    );
+}
+
+#[tokio::test]
+async fn each_observation_is_a_request_but_the_handshake_and_text_are_not() {
+    let outgoing = futures::sink::unfold((), |(), _: Message| async { Ok::<_, axum::Error>(()) });
+    tokio::pin!(outgoing);
+    let mut incoming = futures::stream::iter(
+        [
+            Message::Binary(b"obs-1".to_vec().into()),
+            Message::Text("status".into()),
+            Message::Binary(b"obs-2".to_vec().into()),
+            Message::Text("bye".into()),
+        ]
+        .map(Ok),
+    )
+    .chain(futures::stream::pending());
+    let requests = action_requests(Some(Duration::from_secs(60)));
+    relay(
+        &mut incoming,
+        &mut outgoing,
+        ScriptedWorker::new(),
+        &requests,
+    )
+    .await;
+    // Four frames were written (handshake, two echoes, one text); two are replies.
+    let metrics = &requests.metrics;
+    assert_eq!(completed(metrics, "success", "none"), 2);
+    assert_eq!(metrics.get_inflight_count("policy-a"), 0);
+    assert_eq!(deadline_count(metrics, DEADLINE_MET), 2);
+    assert_eq!(deadline_count(metrics, DEADLINE_MISSED), 0);
+}
+
+#[test]
+fn an_observation_left_unanswered_is_a_cancelled_request() {
+    let requests = action_requests(Some(Duration::from_secs(60)));
+    // What `relay` does when the connection ends with a request still open.
+    drop(requests.arrived());
+    let metrics = &requests.metrics;
+    assert_eq!(completed(metrics, "error", "cancelled"), 1);
+    assert_eq!(completed(metrics, "success", "none"), 0);
+    assert_eq!(metrics.get_inflight_count("policy-a"), 0);
+    assert_eq!(deadline_count(metrics, DEADLINE_MET), 0);
+}
+
+#[tokio::test]
+async fn replies_are_counted_against_the_session_deadline() {
+    let requests = action_requests(Some(Duration::from_millis(20)));
+    requests.replied(requests.arrived());
+    let late = requests.arrived();
+    assert_eq!(requests.metrics.get_inflight_count("policy-a"), 1);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    requests.replied(late);
+    assert_eq!(deadline_count(&requests.metrics, DEADLINE_MET), 1);
+    assert_eq!(deadline_count(&requests.metrics, DEADLINE_MISSED), 1);
+    assert_eq!(completed(&requests.metrics, "success", "none"), 2);
+
+    // A session that states no deadline is counted as neither.
+    let requests = action_requests(None);
+    requests.replied(requests.arrived());
+    assert_eq!(deadline_count(&requests.metrics, DEADLINE_MET), 0);
+    assert_eq!(deadline_count(&requests.metrics, DEADLINE_MISSED), 0);
+    assert_eq!(completed(&requests.metrics, "success", "none"), 1);
+}
+
+#[test]
+fn session_id_and_deadline_come_from_headers_or_the_query() {
+    let query = |raw: &str| -> RobotOpenPiQuery {
+        let uri: axum::http::Uri = format!("http://frontend{ROBOT_OPENPI_PATH}?{raw}")
+            .parse()
+            .unwrap();
+        Query::try_from_uri(&uri).unwrap().0
+    };
+    let mut headers = HeaderMap::new();
+
+    let session = Session::new(&headers, query("model=policy-a"), None);
+    assert!(session.id.starts_with("conn-"), "a session is always named");
+    assert_eq!(session.model.as_deref(), Some("policy-a"));
+    assert_eq!(session.deadline, None);
+
+    // What an OpenPI client can set: the URL.
+    let session = Session::new(&headers, query("session_id=robot-7&deadline_ms=500"), None);
+    assert_eq!(session.id, "robot-7");
+    assert_eq!(session.deadline, Some(Duration::from_millis(500)));
+
+    // Headers, as on other Dynamo requests, win over the query.
+    headers.insert(HEADER_DYNAMO_SESSION_ID, "robot-9".parse().unwrap());
+    headers.insert(HEADER_ACTION_DEADLINE_MS, "250".parse().unwrap());
+    let session = Session::new(&headers, query("session_id=robot-7&deadline_ms=500"), None);
+    assert_eq!(session.id, "robot-9");
+    assert_eq!(session.deadline, Some(Duration::from_millis(250)));
+
+    // The frontend's configured deadline applies when the client states none,
+    // and a client's own deadline wins over it.
+    let configured = Some(Duration::from_millis(800));
+    assert_eq!(
+        Session::new(&HeaderMap::new(), query(""), configured).deadline,
+        configured
+    );
+    assert_eq!(
+        Session::new(&HeaderMap::new(), query("deadline_ms=500"), configured).deadline,
+        Some(Duration::from_millis(500))
+    );
+
+    // A deadline that is not a positive number is no deadline.
+    headers.insert(HEADER_ACTION_DEADLINE_MS, "soon".parse().unwrap());
+    assert_eq!(Session::new(&headers, query(""), None).deadline, None);
+    assert_eq!(
+        Session::new(&HeaderMap::new(), query("deadline_ms=0"), None).deadline,
+        None
     );
 }
 

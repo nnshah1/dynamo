@@ -211,6 +211,7 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
     http_host: str
     http_port: int
     batch_gateway_url: Optional[str] = None
+    action_deadline_ms: Optional[int] = None
     tls_cert_path: Optional[pathlib.Path]
     tls_key_path: Optional[pathlib.Path]
     tls_client_ca_cert_path: Optional[pathlib.Path]
@@ -530,6 +531,18 @@ class FrontendArgGroup(ArgGroup):
             env_var="DYN_HTTP_PORT",
             default=8000,
             help="HTTP port for the engine (u16).",
+            arg_type=int,
+            env=self.env,
+        )
+        add_argument(
+            g,
+            flag_name="--action-deadline-ms",
+            env_var="DYN_ACTION_DEADLINE_MS",
+            default=None,
+            help="How long a reply to a robot-policy (action) request may take, in "
+            "milliseconds, when the client states no deadline. Replies are counted as "
+            "met or missed in dynamo_frontend_request_deadline_total; a late reply is "
+            "still delivered. Unset or 0: no deadline.",
             arg_type=int,
             env=self.env,
         )

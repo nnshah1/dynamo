@@ -742,6 +742,11 @@ impl State {
         self.frontend_api_config.reasoning_field()
     }
 
+    /// Default deadline for action requests whose client states none.
+    pub fn action_deadline(&self) -> Option<std::time::Duration> {
+        self.frontend_api_config.action_deadline()
+    }
+
     pub fn media_rejection(&self) -> MediaRejectionConfig {
         self.frontend_api_config.media_rejection()
     }

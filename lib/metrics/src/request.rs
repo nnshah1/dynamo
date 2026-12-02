@@ -455,6 +455,10 @@ impl SystemOneMetrics {
     }
 }
 
+/// `deadline` label values of the request deadline counter.
+pub const DEADLINE_MET: &str = "met";
+pub const DEADLINE_MISSED: &str = "missed";
+
 pub struct Metrics {
     load_incarnation: u64,
     load_sequence: AtomicU64,
@@ -503,6 +507,7 @@ pub struct Metrics {
     model_migration_max_seq_len_exceeded_total: IntCounterVec,
     model_cancellation_total: IntCounterVec,
     model_rejection_total: IntCounterVec,
+    request_deadline_total: IntCounterVec,
 }
 
 // Inflight tracks requests from HTTP handler start until complete response is finished.
@@ -777,6 +782,9 @@ pub enum Endpoint {
     SystemOne,
     /// OpenAI decisions
     Decisions,
+
+    /// Action models (OpenPI robot-policy route): one observation is one request
+    Actions,
 }
 
 /// Metrics for the HTTP service
@@ -1387,6 +1395,15 @@ impl Metrics {
         )
         .unwrap();
 
+        let request_deadline_total = IntCounterVec::new(
+            Opts::new(
+                frontend_metric_name(frontend_service::REQUEST_DEADLINE_TOTAL),
+                "Requests that stated a deadline for their reply, by whether the reply met it",
+            ),
+            &["model", "endpoint", "deadline"],
+        )
+        .unwrap();
+
         let model_rejection_total = IntCounterVec::new(
             Opts::new(
                 frontend_metric_name(frontend_service::MODEL_REJECTION_TOTAL),
@@ -1433,6 +1450,7 @@ impl Metrics {
             model_migration_max_seq_len_exceeded_total,
             model_cancellation_total,
             model_rejection_total,
+            request_deadline_total,
         };
         initialize_model_load(
             &metrics.awaiting_first_token_requests,
@@ -1657,6 +1675,7 @@ impl Metrics {
         ))?;
         registry.register(Box::new(self.model_cancellation_total.clone()))?;
         registry.register(Box::new(self.model_rejection_total.clone()))?;
+        registry.register(Box::new(self.request_deadline_total.clone()))?;
 
         Ok(())
     }
@@ -1765,6 +1784,36 @@ impl Metrics {
     pub fn get_migration_max_seq_len_exceeded_count(&self, model: &str) -> u64 {
         self.model_migration_max_seq_len_exceeded_total
             .with_label_values(&[model])
+            .get()
+    }
+
+    /// Count a reply to a request that stated a deadline, as having met or
+    /// missed it. Both series are created on first use, so a model that has
+    /// never missed still exports a zero.
+    pub fn inc_request_deadline(&self, model: &str, endpoint: &Endpoint, met: bool) {
+        let endpoint = endpoint.as_str();
+        let met_series =
+            self.request_deadline_total
+                .with_label_values(&[model, endpoint, DEADLINE_MET]);
+        let missed_series =
+            self.request_deadline_total
+                .with_label_values(&[model, endpoint, DEADLINE_MISSED]);
+        if met {
+            met_series.inc()
+        } else {
+            missed_series.inc()
+        }
+    }
+
+    /// Replies counted for `model` on `endpoint` with the given `deadline` label value.
+    pub fn get_request_deadline_count(
+        &self,
+        model: &str,
+        endpoint: &Endpoint,
+        deadline: &str,
+    ) -> u64 {
+        self.request_deadline_total
+            .with_label_values(&[model, endpoint.as_str(), deadline])
             .get()
     }
 
@@ -2146,6 +2195,7 @@ impl std::fmt::Display for Endpoint {
             Endpoint::Generate => write!(f, "generate"),
             Endpoint::SystemOne => write!(f, "systemone"),
             Endpoint::Decisions => write!(f, "decisions"),
+            Endpoint::Actions => write!(f, "actions"),
         }
     }
 }
@@ -2169,6 +2219,7 @@ impl Endpoint {
             Endpoint::Generate => "generate",
             Endpoint::SystemOne => "systemone",
             Endpoint::Decisions => "decisions",
+            Endpoint::Actions => "actions",
         }
     }
 }

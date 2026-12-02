@@ -511,6 +511,8 @@ async def async_main():
     if config.migration_max_seq_len is not None:
         kwargs["migration_max_seq_len"] = config.migration_max_seq_len
 
+    if config.action_deadline_ms:
+        kwargs["action_deadline_ms"] = config.action_deadline_ms
     if config.model_name:
         kwargs["model_name"] = config.model_name
     if config.model_path:

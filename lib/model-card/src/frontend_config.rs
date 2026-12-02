@@ -235,6 +235,7 @@ fn default_reasoning_field() -> ReasoningField {
 /// request-handler state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrontendApiConfig {
+    action_deadline: Option<std::time::Duration>,
     anthropic: AnthropicApiConfig,
     systemone_enabled: bool,
     streaming_dispatch: StreamingDispatchConfig,
@@ -251,6 +252,7 @@ impl FrontendApiConfig {
         reasoning_field: ReasoningField,
     ) -> Self {
         Self {
+            action_deadline: None,
             anthropic,
             systemone_enabled,
             streaming_dispatch,
@@ -269,6 +271,7 @@ impl FrontendApiConfig {
         reasoning_field: ReasoningField,
     ) -> Self {
         Self {
+            action_deadline: None,
             anthropic: AnthropicApiConfig::new(enable_anthropic_api, strip_anthropic_preamble),
             systemone_enabled: enable_systemone_api,
             streaming_dispatch: StreamingDispatchConfig::new(
@@ -310,6 +313,17 @@ impl FrontendApiConfig {
                 .unwrap_or_else(|| defaults.streaming_dispatch().reasoning_dispatch()),
             reasoning_field.unwrap_or_else(|| defaults.reasoning_field()),
         ))
+    }
+
+    /// How long a reply to an action request may take when the client states
+    /// no deadline of its own. Measured, not enforced.
+    pub fn action_deadline(&self) -> Option<std::time::Duration> {
+        self.action_deadline
+    }
+
+    /// Zero means no deadline.
+    pub fn set_action_deadline_ms(&mut self, ms: u64) {
+        self.action_deadline = (ms > 0).then(|| std::time::Duration::from_millis(ms));
     }
 
     pub fn anthropic(&self) -> &AnthropicApiConfig {
@@ -364,6 +378,7 @@ impl FrontendApiConfig {
 impl Default for FrontendApiConfig {
     fn default() -> Self {
         Self {
+            action_deadline: None,
             anthropic: Default::default(),
             systemone_enabled: env_is_truthy(env_llm::DYN_ENABLE_SYSTEMONE_API),
             streaming_dispatch: Default::default(),

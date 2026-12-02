@@ -207,6 +207,9 @@ class frontend_service:
     MODEL_CANCELLATION_TOTAL = "model_cancellation_total"
     # Total number of requests rejected due to resource exhaustion
     MODEL_REJECTION_TOTAL = "model_rejection_total"
+    # Requests that stated a deadline for their reply, by whether the reply
+    # met it (`deadline` = `met` or `missed`)
+    REQUEST_DEADLINE_TOTAL = "request_deadline_total"
     # Active decode blocks (KV cache blocks) per worker
     # Gauge metric tracking current KV cache block utilization for each worker
     WORKER_ACTIVE_DECODE_BLOCKS = "worker_active_decode_blocks"

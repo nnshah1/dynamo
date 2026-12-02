@@ -346,6 +346,10 @@ pub mod frontend_service {
     /// Total number of requests rejected due to resource exhaustion
     pub const MODEL_REJECTION_TOTAL: &str = "model_rejection_total";
 
+    /// Requests that stated a deadline for their reply, by whether the reply
+    /// met it (`deadline` = `met` or `missed`)
+    pub const REQUEST_DEADLINE_TOTAL: &str = "request_deadline_total";
+
     /// Active decode blocks (KV cache blocks) per worker
     /// Gauge metric tracking current KV cache block utilization for each worker
     pub const WORKER_ACTIVE_DECODE_BLOCKS: &str = "worker_active_decode_blocks";

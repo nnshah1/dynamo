@@ -623,7 +623,7 @@ fn compute_index(endpoint: &Endpoint, request_type: &RequestType, status: &Statu
         Endpoint::Audios => todo!(),
         Endpoint::Transcriptions => todo!(),
         Endpoint::Generate => todo!(),
-        Endpoint::SystemOne | Endpoint::Decisions => {
+        Endpoint::SystemOne | Endpoint::Decisions | Endpoint::Actions => {
             unreachable!("this fixture indexes only completion endpoints")
         }
     };
