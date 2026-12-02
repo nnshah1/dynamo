@@ -1398,7 +1398,7 @@ impl Metrics {
         let request_deadline_total = IntCounterVec::new(
             Opts::new(
                 frontend_metric_name(frontend_service::REQUEST_DEADLINE_TOTAL),
-                "Requests that stated a deadline for their reply, by whether the reply met it",
+                "Replies to requests that have a deadline, by whether the reply met it",
             ),
             &["model", "endpoint", "deadline"],
         )

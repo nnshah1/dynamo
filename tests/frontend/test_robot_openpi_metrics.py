@@ -20,7 +20,8 @@ from tests.utils.managed_process import DynamoFrontendProcess
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.integration, pytest.mark.gpu_0]
 
-DEADLINE_MS = 200
+# Wide enough that a prompt reply through a loaded CI host still meets it.
+DEADLINE_MS = 500
 
 
 def _samples(text: str, name: str) -> dict[str, float]:

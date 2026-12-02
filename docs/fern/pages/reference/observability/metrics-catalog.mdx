@@ -149,11 +149,11 @@ Counters for requests that end early: [cancellations](../../developer-guide/know
 
 ### Request Deadlines
 
-A request may state how long its reply may take. Only the robot-policy WebSocket route (`/v1/realtime/robot/openpi`, `endpoint="actions"`) has a deadline today. Set it on the frontend with `--action-deadline-ms` (`DYN_ACTION_DEADLINE_MS`), since robot clients do not state one; a client that does, with `x-dynamo-action-deadline-ms` or `?deadline_ms=` at connect, overrides it for every observation of its connection. Each observation is one request in the [request metrics](#frontend-metrics) above, measured from its arrival to the moment its reply was written to the socket; an observation the connection ended without answering is counted there with `error_type="cancelled"`. The deadline is measured, not enforced: a late reply is still delivered.
+A request may state how long its reply may take. Only the robot-policy WebSocket route (`/v1/realtime/robot/openpi`, `endpoint="actions"`) has a deadline today. Set it on the frontend with `--action-deadline-ms` (`DYN_ACTION_DEADLINE_MS`), since robot clients do not state one; a client that does, with `x-dynamo-action-deadline-ms` or `?deadline_ms=` at connect, overrides it for every observation of its connection. Each observation is one request in the [request metrics](#frontend-metrics) above, measured from its arrival to the moment its reply was written to the socket; an observation still unanswered when the client leaves is counted there with `error_type="cancelled"`, and one still unanswered when the policy fails or ends the connection with `error_type="internal"`. The deadline is measured, not enforced: a late reply is still delivered. A deadline value that is not a positive whole number is ignored.
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
-| `dynamo_frontend_request_deadline_total` | counter | `model`, `endpoint`, `deadline` | Replies to requests that stated a deadline, by whether the reply met it: `deadline` is `met` or `missed`. Requests that stated none are not counted. | Experimental |
+| `dynamo_frontend_request_deadline_total` | counter | `model`, `endpoint`, `deadline` | Replies to requests that have a deadline, by whether the reply met it: `deadline` is `met` or `missed`. Requests without a deadline, and requests that got no reply, are not counted. | Experimental |
 
 ### Per-Worker Load and Timing Gauges
 

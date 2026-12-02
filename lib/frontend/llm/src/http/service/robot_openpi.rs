@@ -63,12 +63,15 @@ struct RobotOpenPiQuery {
     model: Option<String>,
     /// Query form of [`HEADER_DYNAMO_SESSION_ID`].
     session_id: Option<String>,
-    /// Query form of [`HEADER_ACTION_DEADLINE_MS`].
-    deadline_ms: Option<u64>,
+    /// Query form of [`HEADER_ACTION_DEADLINE_MS`]. Kept as text so that a
+    /// value that is not a number is ignored, as it is in the header, instead
+    /// of refusing the connection.
+    deadline_ms: Option<String>,
 }
 
 /// How long a reply may take, in milliseconds, for every request of the
-/// session. Measured, not enforced.
+/// session. Measured, not enforced. A value that is not a positive whole
+/// number is ignored.
 pub const HEADER_ACTION_DEADLINE_MS: &str = "x-dynamo-action-deadline-ms";
 
 /// What a connection said about itself when it connected.
@@ -97,10 +100,10 @@ impl Session {
             .map(str::to_string)
             .or(query.session_id.filter(|id| !id.is_empty()))
             .unwrap_or_else(|| format!("conn-{}", uuid::Uuid::new_v4()));
+        let millis = |value: &str| value.trim().parse::<u64>().ok().filter(|ms| *ms > 0);
         let deadline = header(HEADER_ACTION_DEADLINE_MS)
-            .and_then(|value| value.parse().ok())
-            .or(query.deadline_ms)
-            .filter(|ms| *ms > 0)
+            .and_then(millis)
+            .or_else(|| query.deadline_ms.as_deref().and_then(millis))
             .map(Duration::from_millis)
             .or(default_deadline);
         Self {
@@ -206,7 +209,8 @@ struct ActionRequests {
 
 impl ActionRequests {
     /// An observation arrived. Until [`Self::replied`] it counts as inflight;
-    /// dropped without a reply, it is recorded as cancelled.
+    /// dropped without a reply, it is recorded as cancelled, which is what a
+    /// client leaving amounts to. See [`Self::worker_ended`] for the other case.
     fn arrived(&self) -> InflightGuard {
         let mut request = self.metrics.clone().create_inflight_guard(
             &self.model,
@@ -216,6 +220,14 @@ impl ActionRequests {
         );
         request.mark_error(ErrorType::Cancelled);
         request
+    }
+
+    /// The worker ended the session, or failed, with requests still open.
+    /// They are the worker's failures, not cancellations by the client.
+    fn worker_ended(&self, unanswered: &mut VecDeque<InflightGuard>) {
+        for request in unanswered.iter_mut() {
+            request.mark_error(ErrorType::Internal);
+        }
     }
 
     /// The reply was written to the socket. The frontend does not decode
@@ -244,8 +256,9 @@ impl ActionRequests {
 
 /// Each binary message read off the socket is a request, open until its reply
 /// is written. The protocol answers binary messages one for one and in order,
-/// so replies are matched to requests by position; a binary frame the worker
-/// sends unasked (the handshake) is not a reply.
+/// so replies are matched to requests by position. The worker's first binary
+/// frame is the handshake (the policy's metadata), which answers nothing even
+/// when a client has sent an observation without waiting for it.
 async fn relay<S, T>(
     ws_rx: &mut S,
     ws_tx: &mut T,
@@ -273,15 +286,18 @@ where
 
     let mut pending: Option<ActionFrame> = None;
     let mut worker_reading = true;
+    let mut handshake_relayed = false;
     loop {
         tokio::select! {
             response = responses.next() => {
                 let Some(annotated) = response else {
                     // The worker ended the connection (for example on idle timeout).
+                    requests.worker_ended(&mut awaiting_reply);
                     return None;
                 };
                 if let Some(error) = annotated.error {
                     tracing::warn!(?error, "robot OpenPI worker stream failed");
+                    requests.worker_ended(&mut awaiting_reply);
                     return Some(close_message(close_code::ERROR, "worker stream failed"));
                 }
                 let Some(frame) = annotated.data else { continue; };
@@ -292,10 +308,12 @@ where
                         Ok(text) => Message::Text(text),
                         Err(_) => {
                             tracing::warn!("robot OpenPI worker sent a non-UTF-8 text frame");
+                            requests.worker_ended(&mut awaiting_reply);
                             return Some(close_message(close_code::ERROR, "worker stream failed"));
                         }
                     },
                     ActionFrameKind::Close => {
+                        requests.worker_ended(&mut awaiting_reply);
                         return Some(close_message(
                             frame.code.unwrap_or(close_code::NORMAL),
                             frame.reason.as_deref().unwrap_or(""),
@@ -304,7 +322,9 @@ where
                 };
                 match tokio::time::timeout(SOCKET_WRITE_TIMEOUT, ws_tx.send(message)).await {
                     Ok(Ok(())) => {
-                        if is_binary && let Some(request) = awaiting_reply.pop_front() {
+                        if is_binary && !std::mem::replace(&mut handshake_relayed, true) {
+                            // The handshake; see above.
+                        } else if is_binary && let Some(request) = awaiting_reply.pop_front() {
                             requests.replied(request);
                         }
                     }

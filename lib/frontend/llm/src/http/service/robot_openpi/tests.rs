@@ -26,6 +26,7 @@ fn completed(metrics: &Metrics, status: &str, error_type: &str) -> u64 {
     let (status, error_type) = match (status, error_type) {
         ("success", "none") => (Status::Success, ErrorType::None),
         ("error", "cancelled") => (Status::Error, ErrorType::Cancelled),
+        ("error", "internal") => (Status::Error, ErrorType::Internal),
         other => panic!("unexpected labels {other:?}"),
     };
     metrics.get_request_counter(
@@ -41,7 +42,8 @@ fn deadline_count(metrics: &Metrics, deadline: &str) -> u64 {
     metrics.get_request_deadline_count("policy-a", &Endpoint::Actions, deadline)
 }
 
-/// A scripted policy worker: sends a handshake, echoes every binary frame, and
+/// A scripted policy worker: sends a handshake, echoes every binary frame
+/// except `hold` (which it leaves unanswered), and
 /// reacts to text commands (`close` closes with a code, `fail` errors, `bye`
 /// ends the stream).
 struct ScriptedWorker {
@@ -72,6 +74,7 @@ impl AsyncEngine<ManyIn<ActionFrame>, ManyOut<Annotated<ActionFrame>>, anyhow::E
             yield Annotated::from_data(ActionFrame::binary(b"handshake".to_vec()));
             while let Some(frame) = requests.next().await {
                 match (frame.kind, frame.data.as_ref()) {
+                    (ActionFrameKind::Binary, b"hold") => {}
                     (ActionFrameKind::Binary, data) => {
                         let mut reply = b"echo:".to_vec();
                         reply.extend_from_slice(data);
@@ -272,6 +275,98 @@ async fn each_observation_is_a_request_but_the_handshake_and_text_are_not() {
     assert_eq!(deadline_count(metrics, DEADLINE_MISSED), 0);
 }
 
+/// A policy that sends its handshake only after the first observation has
+/// reached it, then ends without answering.
+struct LateHandshake;
+
+#[async_trait]
+impl AsyncEngine<ManyIn<ActionFrame>, ManyOut<Annotated<ActionFrame>>, anyhow::Error>
+    for LateHandshake
+{
+    async fn generate(
+        &self,
+        input: ManyIn<ActionFrame>,
+    ) -> anyhow::Result<ManyOut<Annotated<ActionFrame>>> {
+        let context = input.context();
+        let (requests, _) = input.into_parts();
+        let mut requests = requests.take().expect("request stream taken once");
+        let output = stream! {
+            requests.next().await;
+            yield Annotated::from_data(ActionFrame::binary(b"handshake".to_vec()));
+        };
+        Ok(ResponseStream::new(Box::pin(output), context))
+    }
+}
+
+/// Relay `client` messages (the socket stays open after them unless
+/// `then_close`) and return the metrics the session recorded.
+async fn relay_metrics(
+    engine: ActionBidirectionalEngine,
+    client: Vec<Message>,
+    then_close: bool,
+) -> Arc<Metrics> {
+    let outgoing = futures::sink::unfold((), |(), _: Message| async { Ok::<_, axum::Error>(()) });
+    tokio::pin!(outgoing);
+    let requests = action_requests(Some(Duration::from_secs(60)));
+    let scripted = futures::stream::iter(client.into_iter().map(Ok));
+    if then_close {
+        let mut incoming = scripted;
+        relay(&mut incoming, &mut outgoing, engine, &requests).await;
+    } else {
+        let mut incoming = scripted.chain(futures::stream::pending());
+        relay(&mut incoming, &mut outgoing, engine, &requests).await;
+    }
+    requests.metrics.clone()
+}
+
+#[tokio::test]
+async fn the_handshake_does_not_answer_an_observation_sent_before_it() {
+    let metrics = relay_metrics(
+        Arc::new(LateHandshake),
+        vec![Message::Binary(b"obs".to_vec().into())],
+        false,
+    )
+    .await;
+    assert_eq!(completed(&metrics, "success", "none"), 0);
+    assert_eq!(deadline_count(&metrics, DEADLINE_MET), 0);
+    // The policy ended without answering it.
+    assert_eq!(completed(&metrics, "error", "internal"), 1);
+    assert_eq!(metrics.get_inflight_count("policy-a"), 0);
+}
+
+#[tokio::test]
+async fn a_request_open_when_the_client_leaves_is_cancelled() {
+    let metrics = relay_metrics(
+        ScriptedWorker::new(),
+        vec![Message::Binary(b"hold".to_vec().into())],
+        true,
+    )
+    .await;
+    assert_eq!(completed(&metrics, "error", "cancelled"), 1);
+    assert_eq!(completed(&metrics, "error", "internal"), 0);
+    assert_eq!(metrics.get_inflight_count("policy-a"), 0);
+}
+
+#[tokio::test]
+async fn a_request_open_when_the_worker_fails_or_closes_is_an_internal_error() {
+    for command in ["fail", "close", "bye"] {
+        let metrics = relay_metrics(
+            ScriptedWorker::new(),
+            vec![
+                Message::Binary(b"obs".to_vec().into()),
+                Message::Binary(b"hold".to_vec().into()),
+                Message::Text(command.into()),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(completed(&metrics, "success", "none"), 1, "{command}");
+        assert_eq!(completed(&metrics, "error", "internal"), 1, "{command}");
+        assert_eq!(completed(&metrics, "error", "cancelled"), 0, "{command}");
+        assert_eq!(metrics.get_inflight_count("policy-a"), 0, "{command}");
+    }
+}
+
 #[test]
 fn an_observation_left_unanswered_is_a_cancelled_request() {
     let requests = action_requests(Some(Duration::from_secs(60)));
@@ -342,6 +437,22 @@ fn session_id_and_deadline_come_from_headers_or_the_query() {
         Session::new(&HeaderMap::new(), query("deadline_ms=500"), configured).deadline,
         Some(Duration::from_millis(500))
     );
+
+    // A value that is not a positive whole number is ignored wherever it is,
+    // and does not hide a usable one.
+    let mut headers = HeaderMap::new();
+    headers.insert(HEADER_ACTION_DEADLINE_MS, "0".parse().unwrap());
+    assert_eq!(
+        Session::new(&headers, query("deadline_ms=500"), configured).deadline,
+        Some(Duration::from_millis(500))
+    );
+    for raw in ["deadline_ms=abc", "deadline_ms=-1", "deadline_ms="] {
+        assert_eq!(
+            Session::new(&HeaderMap::new(), query(raw), configured).deadline,
+            configured,
+            "{raw}"
+        );
+    }
 
     // A deadline that is not a positive number is no deadline.
     headers.insert(HEADER_ACTION_DEADLINE_MS, "soon".parse().unwrap());

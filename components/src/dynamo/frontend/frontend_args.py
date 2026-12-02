@@ -336,6 +336,12 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
                 "--batch-gateway-url is only supported by the HTTP frontend, "
                 f"so it cannot be combined with {mode_flag}"
             )
+        if self.action_deadline_ms is not None and not (
+            0 <= self.action_deadline_ms <= _U32_MAX
+        ):
+            raise ValueError(
+                f"--action-deadline-ms must be between 0 and {_U32_MAX} (0=none)"
+            )
         if self.migration_limit < 0 or self.migration_limit > _U32_MAX:
             raise ValueError(
                 f"--migration-limit must be between 0 and {_U32_MAX} (0=disabled)"
