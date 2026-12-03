@@ -39,8 +39,8 @@ use axum::{
 use dynamo_discovery::ModelManager;
 use dynamo_frontend_protocols::agents::HEADER_DYNAMO_SESSION_ID;
 use dynamo_frontend_protocols::types::{ActionBidirectionalEngine, ActionFrame, ActionFrameKind};
-use dynamo_protocols::experimental::openpi;
 use dynamo_metrics::request::{Endpoint, ErrorType, InflightGuard, Metrics};
+use dynamo_protocols::experimental::openpi;
 use dynamo_runtime::engine::AsyncEngineContextProvider;
 use dynamo_runtime::pipeline::{Context, RequestStream};
 use futures::{SinkExt, StreamExt};

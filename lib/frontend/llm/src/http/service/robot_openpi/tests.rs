@@ -402,7 +402,7 @@ async fn replies_are_counted_against_the_session_deadline() {
 #[test]
 fn session_id_and_deadline_come_from_headers_or_the_query() {
     let query = |raw: &str| -> RobotOpenPiQuery {
-        let uri: axum::http::Uri = format!("http://frontend{ROBOT_OPENPI_PATH}?{raw}")
+        let uri: axum::http::Uri = format!("http://frontend{}?{raw}", openpi::PATH)
             .parse()
             .unwrap();
         Query::try_from_uri(&uri).unwrap().0

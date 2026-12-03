@@ -15,7 +15,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from tests.robot.openpi_parity.wire import pack
+from msgspec import msgpack
 from tests.utils.managed_process import DynamoFrontendProcess
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.integration, pytest.mark.gpu_0]
@@ -44,8 +44,8 @@ def _one(samples: dict[str, float], *label_parts: str) -> float:
 async def test_observations_are_requests_counted_against_the_deadline(
     request, tmp_path, monkeypatch
 ):
-    metadata = pack({"action_dim": 2})
-    reply = pack({"actions": [[1.0, 0.0]]})
+    metadata = msgpack.encode({"action_dim": 2})
+    reply = msgpack.encode({"actions": [[1.0, 0.0]]})
 
     async def policy(req):
         ws = web.WebSocketResponse()
@@ -64,17 +64,13 @@ async def test_observations_are_requests_counted_against_the_deadline(
         frontend = DynamoFrontendProcess(
             request,
             frontend_port=0,
-            extra_env={"DYN_FILE_KV": str(tmp_path)},
             extra_args=[
-                "--discovery-backend",
-                "file",
-                "--event-plane",
-                "zmq",
-                "--request-plane",
-                "tcp",
+                "--direct",
+                "--direct-backend",
+                "openpi",
                 "--model-name",
                 "arm",
-                "--openpi-engine-url",
+                "--engine-url",
                 str(upstream.make_url("/policy").with_scheme("ws")),
                 "--action-deadline-ms",
                 str(DEADLINE_MS),
