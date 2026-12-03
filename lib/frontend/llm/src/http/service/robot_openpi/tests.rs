@@ -31,6 +31,7 @@ fn completed(metrics: &Metrics, status: &str, error_type: &str) -> u64 {
         ("success", "none") => (Status::Success, ErrorType::None),
         ("error", "cancelled") => (Status::Error, ErrorType::Cancelled),
         ("error", "internal") => (Status::Error, ErrorType::Internal),
+        ("error", "overload") => (Status::Error, ErrorType::Overload),
         other => panic!("unexpected labels {other:?}"),
     };
     metrics.get_request_counter(
@@ -406,7 +407,7 @@ async fn a_request_open_when_the_worker_fails_or_closes_is_an_internal_error() {
 fn an_observation_left_unanswered_is_a_cancelled_request() {
     let requests = action_requests(Some(Duration::from_secs(60)));
     // What `relay` does when the connection ends with a request still open.
-    drop(requests.arrived());
+    drop(requests.arrived(b""));
     let metrics = &requests.metrics;
     assert_eq!(completed(metrics, "error", "cancelled"), 1);
     assert_eq!(completed(metrics, "success", "none"), 0);
@@ -417,18 +418,18 @@ fn an_observation_left_unanswered_is_a_cancelled_request() {
 #[tokio::test]
 async fn replies_are_counted_against_the_session_deadline() {
     let requests = action_requests(Some(Duration::from_millis(20)));
-    requests.replied(requests.arrived());
-    let late = requests.arrived();
+    requests.replied(requests.arrived(b""), None);
+    let late = requests.arrived(b"");
     assert_eq!(requests.metrics.get_inflight_count("policy-a"), 1);
     tokio::time::sleep(Duration::from_millis(40)).await;
-    requests.replied(late);
+    requests.replied(late, None);
     assert_eq!(deadline_count(&requests.metrics, DEADLINE_MET), 1);
     assert_eq!(deadline_count(&requests.metrics, DEADLINE_MISSED), 1);
     assert_eq!(completed(&requests.metrics, "success", "none"), 2);
 
     // A session that states no deadline is counted as neither.
     let requests = action_requests(None);
-    requests.replied(requests.arrived());
+    requests.replied(requests.arrived(b""), None);
     assert_eq!(deadline_count(&requests.metrics, DEADLINE_MET), 0);
     assert_eq!(deadline_count(&requests.metrics, DEADLINE_MISSED), 0);
     assert_eq!(completed(&requests.metrics, "success", "none"), 1);
@@ -601,4 +602,121 @@ async fn worker_that_never_reads_cannot_hide_a_disconnect_behind_a_full_queue() 
         close_parts(close),
         Some((close_code::ERROR, "worker input stalled".into()))
     );
+}
+
+/// `{"x-dynamo-action-deadline-ms": <ms>}` as a float64.
+fn observation_with_deadline(ms: f64) -> Vec<u8> {
+    let mut frame = vec![0x81, 0xd9, FIELD_ACTION_DEADLINE_MS.len() as u8];
+    frame.extend(FIELD_ACTION_DEADLINE_MS.as_bytes());
+    frame.push(0xcb);
+    frame.extend(ms.to_be_bytes());
+    frame
+}
+
+/// `{"type": "error", "error": <code>}`.
+fn error_reply(code: &str) -> Vec<u8> {
+    let mut frame = vec![0x82, 0xa4];
+    frame.extend(b"type");
+    frame.extend([0xa5]);
+    frame.extend(b"error");
+    frame.extend([0xa5]);
+    frame.extend(b"error");
+    frame.extend([0xd9, code.len() as u8]);
+    frame.extend(code.as_bytes());
+    frame
+}
+
+#[tokio::test]
+async fn an_observation_can_state_its_own_deadline() {
+    // The session allows 20 ms; this observation allows a second.
+    let requests = action_requests(Some(Duration::from_millis(20)));
+    let generous = requests.arrived(&observation_with_deadline(1000.0));
+    let session = requests.arrived(b"");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    requests.replied(generous, None);
+    requests.replied(session, None);
+    assert_eq!(deadline_count(&requests.metrics, DEADLINE_MET), 1);
+    assert_eq!(deadline_count(&requests.metrics, DEADLINE_MISSED), 1);
+
+    // A session without a deadline still honours one stated on the observation,
+    // and ignores a value that is not a usable duration.
+    let requests = action_requests(None);
+    requests.replied(requests.arrived(&observation_with_deadline(1000.0)), None);
+    requests.replied(requests.arrived(&observation_with_deadline(-5.0)), None);
+    requests.replied(requests.arrived(&observation_with_deadline(f64::NAN)), None);
+    assert_eq!(deadline_count(&requests.metrics, DEADLINE_MET), 1);
+    assert_eq!(deadline_count(&requests.metrics, DEADLINE_MISSED), 0);
+}
+
+#[test]
+fn an_error_reply_is_a_failed_request_that_missed_its_deadline() {
+    assert_eq!(
+        policy_error(&error_reply("would_be_late")),
+        Some(ErrorType::Overload)
+    );
+    assert_eq!(
+        policy_error(&error_reply("queue_full")),
+        Some(ErrorType::Overload)
+    );
+    assert_eq!(
+        policy_error(&error_reply("executor_error")),
+        Some(ErrorType::Internal)
+    );
+    assert_eq!(policy_error(b"echo:obs"), None);
+    assert_eq!(policy_error(&observation_with_deadline(1.0)), None);
+
+    let requests = action_requests(Some(Duration::from_secs(1)));
+    requests.replied(
+        requests.arrived(b""),
+        policy_error(&error_reply("would_be_late")),
+    );
+    requests.replied(
+        requests.arrived(b""),
+        policy_error(&error_reply("executor_error")),
+    );
+    requests.replied(requests.arrived(b""), None);
+    assert_eq!(completed(&requests.metrics, "error", "overload"), 1);
+    assert_eq!(completed(&requests.metrics, "error", "internal"), 1);
+    assert_eq!(completed(&requests.metrics, "success", "none"), 1);
+    assert_eq!(deadline_count(&requests.metrics, DEADLINE_MET), 1);
+    assert_eq!(deadline_count(&requests.metrics, DEADLINE_MISSED), 2);
+    assert_eq!(requests.metrics.get_inflight_count("policy-a"), 0);
+}
+
+/// A policy that refuses the first observation and ends.
+struct Refuser;
+
+#[async_trait]
+impl AsyncEngine<ManyIn<ActionFrame>, ManyOut<ActionResponse>, anyhow::Error> for Refuser {
+    async fn generate(
+        &self,
+        input: ManyIn<ActionFrame>,
+    ) -> anyhow::Result<ManyOut<ActionResponse>> {
+        let context = input.context();
+        let (requests, _) = input.into_parts();
+        let mut requests = requests.take().expect("request stream taken once");
+        let output = stream! {
+            yield ActionResponse::from_data(ActionFrame::binary(b"handshake".to_vec()));
+            if requests.next().await.is_some() {
+                yield ActionResponse::from_data(ActionFrame::binary(error_reply("would_be_late")));
+            }
+        };
+        Ok(ResponseStream::new(Box::pin(output), context))
+    }
+}
+
+#[tokio::test]
+async fn a_relayed_refusal_is_recorded_as_overload_and_a_missed_deadline() {
+    let metrics = relay_metrics(
+        Arc::new(Refuser),
+        vec![Message::Binary(b"obs".to_vec().into())],
+        false,
+    )
+    .await;
+    assert_eq!(completed(&metrics, "error", "overload"), 1);
+    assert_eq!(completed(&metrics, "success", "none"), 0);
+    assert_eq!(completed(&metrics, "error", "cancelled"), 0);
+    assert_eq!(deadline_count(&metrics, DEADLINE_MISSED), 1);
+    assert_eq!(deadline_count(&metrics, DEADLINE_MET), 0);
+    assert_eq!(metrics.get_inflight_count("policy-a"), 0);
 }

@@ -18,6 +18,12 @@
 //! Metrics: each observation is one frontend request on the `actions`
 //! endpoint, from the moment it arrived to the moment its reply was written
 //! to the socket, and is recorded in the request metrics every endpoint has.
+//! One observation can state its own deadline as a top-level number field named
+//! like the header ([`FIELD_ACTION_DEADLINE_MS`]); the frame is relayed
+//! unchanged, so a scheduler behind the frontend sees the same value. A reply
+//! that is an error map in place of an action chunk is recorded as a failed
+//! request.
+//!
 //! A reply to a session that stated a deadline is also counted as having met
 //! or missed it. The deadline is only measured: a late reply is still
 //! delivered.
@@ -55,6 +61,7 @@ use super::websocket::{
 };
 use super::{RouteDoc, service_v2};
 
+mod peek;
 #[cfg(test)]
 mod tests;
 
@@ -76,6 +83,34 @@ struct RobotOpenPiQuery {
 /// session. Measured, not enforced. A value that is not a positive whole
 /// number is ignored.
 pub const HEADER_ACTION_DEADLINE_MS: &str = "x-dynamo-action-deadline-ms";
+
+/// The same deadline stated for one request: a top-level number, in
+/// milliseconds, in the observation map. It overrides the session's deadline
+/// for that observation and is relayed with it, so a scheduler behind the
+/// frontend can order and refuse work by it.
+pub const FIELD_ACTION_DEADLINE_MS: &str = HEADER_ACTION_DEADLINE_MS;
+
+/// A policy that refuses a request replies with a map `{"type": "error",
+/// "error": <code>}` in place of an action chunk. These codes mean it had no
+/// time or room for the request; any other code is the policy's own failure.
+const REFUSAL_CODES: [&str; 2] = ["would_be_late", "queue_full"];
+
+/// What kind of error a reply frame reports, if it is an error reply.
+fn policy_error(reply: &[u8]) -> Option<ErrorType> {
+    if peek::top_level_field(reply, "type")? != peek::Field::Str("error") {
+        return None;
+    }
+    match peek::top_level_field(reply, "error") {
+        Some(peek::Field::Str(code)) if REFUSAL_CODES.contains(&code) => Some(ErrorType::Overload),
+        _ => Some(ErrorType::Internal),
+    }
+}
+
+/// One observation awaiting its reply.
+struct OpenRequest {
+    guard: InflightGuard,
+    deadline: Option<Duration>,
+}
 
 /// What a connection said about itself when it connected.
 #[derive(Debug, Clone, PartialEq)]
@@ -189,30 +224,54 @@ impl ActionRequests {
     /// An observation arrived. Until [`Self::replied`] it counts as inflight;
     /// dropped without a reply, it is recorded as cancelled, which is what a
     /// client leaving amounts to. See [`Self::worker_ended`] for the other case.
-    fn arrived(&self) -> InflightGuard {
-        let mut request = self.metrics.clone().create_inflight_guard(
+    fn arrived(&self, observation: &[u8]) -> OpenRequest {
+        let mut guard = self.metrics.clone().create_inflight_guard(
             &self.model,
             Endpoint::Actions,
             false,
             &self.session,
         );
-        request.mark_error(ErrorType::Cancelled);
-        request
+        guard.mark_error(ErrorType::Cancelled);
+        // A deadline on the observation itself wins over the session's.
+        let stated = match peek::top_level_field(observation, FIELD_ACTION_DEADLINE_MS) {
+            Some(peek::Field::Number(ms)) if ms.is_finite() && ms >= 0.0 => {
+                Duration::try_from_secs_f64(ms / 1000.0).ok()
+            }
+            _ => None,
+        };
+        OpenRequest {
+            guard,
+            deadline: stated.or(self.deadline),
+        }
     }
 
     /// The worker ended the session, or failed, with requests still open.
     /// They are the worker's failures, not cancellations by the client.
-    fn worker_ended(&self, unanswered: &mut mpsc::UnboundedReceiver<InflightGuard>) {
+    fn worker_ended(&self, unanswered: &mut mpsc::UnboundedReceiver<OpenRequest>) {
         while let Ok(mut request) = unanswered.try_recv() {
-            request.mark_error(ErrorType::Internal);
+            request.guard.mark_error(ErrorType::Internal);
         }
     }
 
-    /// The reply was written to the socket. The frontend does not decode
-    /// payloads, so an error reply from the policy counts as a reply.
-    fn replied(&self, mut request: InflightGuard) {
+    /// The reply was written to the socket. `policy_error` is set when the
+    /// reply was an error in place of an action chunk (see [`policy_error`]):
+    /// the request is then recorded as failed, and as having missed its
+    /// deadline, since the robot got no chunk in time.
+    fn replied(&self, request: OpenRequest, policy_error: Option<ErrorType>) {
+        let OpenRequest {
+            guard: mut request,
+            deadline,
+        } = request;
+        if let Some(error) = policy_error {
+            request.mark_error(error);
+            if deadline.is_some() {
+                self.metrics
+                    .inc_request_deadline(&self.model, &Endpoint::Actions, false);
+            }
+            return;
+        }
         request.mark_ok();
-        let Some(deadline) = self.deadline else {
+        let Some(deadline) = deadline else {
             return;
         };
         let elapsed_ms = request.elapsed_ms();
@@ -249,7 +308,7 @@ where
 {
     // Requests in arrival order, from the half that reads the client to the
     // half that writes replies.
-    let (opened_tx, mut opened_rx) = mpsc::unbounded_channel::<InflightGuard>();
+    let (opened_tx, mut opened_rx) = mpsc::unbounded_channel::<OpenRequest>();
     // Apply backpressure after one queued observation. Each may contain several images.
     let (req_tx, req_rx) = mpsc::channel::<ActionFrame>(1);
     let input = Context::new(RequestStream::new(Box::pin(ReceiverStream::new(req_rx))));
@@ -330,7 +389,7 @@ async fn forward_client<S>(
     reader: &mut S,
     requests: mpsc::Sender<ActionFrame>,
     metrics: &ActionRequests,
-    opened: mpsc::UnboundedSender<InflightGuard>,
+    opened: mpsc::UnboundedSender<OpenRequest>,
 ) -> RelayEnd
 where
     S: futures::Stream<Item = Result<Message, axum::Error>> + Unpin,
@@ -352,7 +411,7 @@ where
         let frame = match msg {
             Some(Ok(Message::Binary(data))) => {
                 // Opened before the worker can see it, so its reply finds it.
-                let _ = opened.send(metrics.arrived());
+                let _ = opened.send(metrics.arrived(&data));
                 ActionFrame::binary(data)
             }
             Some(Ok(Message::Text(text))) => ActionFrame::text(text),
@@ -404,7 +463,7 @@ async fn forward_responses<T>(
     responses: &mut ManyOut<ActionResponse>,
     writer: &mut T,
     requests: &ActionRequests,
-    opened: &mut mpsc::UnboundedReceiver<InflightGuard>,
+    opened: &mut mpsc::UnboundedReceiver<OpenRequest>,
 ) -> RelayEnd
 where
     T: futures::Sink<Message, Error = axum::Error> + Unpin,
@@ -425,6 +484,11 @@ where
             continue;
         };
         let is_binary = frame.kind == ActionFrameKind::Binary;
+        let reply_error = if is_binary && handshake_relayed {
+            policy_error(&frame.data)
+        } else {
+            None
+        };
         let message = match frame.kind {
             ActionFrameKind::Binary => Message::Binary(frame.data),
             ActionFrameKind::Text => match Utf8Bytes::try_from(frame.data) {
@@ -453,7 +517,7 @@ where
         if is_binary && !std::mem::replace(&mut handshake_relayed, true) {
             // The handshake; see `relay`.
         } else if is_binary && let Ok(request) = opened.try_recv() {
-            requests.replied(request);
+            requests.replied(request, reply_error);
         }
     }
     RelayEnd::Done(Some(close_message(close_code::NORMAL, "")))
