@@ -8,18 +8,16 @@
 //! can select a model with `?model=<name>` or connect to the sole policy.
 
 //! Sessions and deadlines: a connection is one session. Like other Dynamo
-//! requests it may name itself with the `x-dynamo-session-id` header. How long
-//! a reply may take is configured on the frontend (`--action-deadline-ms`),
-//! because robot clients do not state one; a client that does, with
-//! `x-dynamo-action-deadline-ms`, overrides it for its session. An OpenPI
-//! client can only choose the URL it connects to, so both can also be given as
-//! query parameters (`session_id`, `deadline_ms`); a header wins.
+//! requests it may name itself with the `x-dynamo-session-id` header; an
+//! OpenPI client can only choose the URL it connects to, so the name can also
+//! be given as the `session_id` query parameter (the header wins). How long a
+//! reply may take is configured on the frontend (`--action-deadline-ms`).
 //!
 //! Metrics: each observation is one frontend request on the `actions`
 //! endpoint, from the moment it arrived to the moment its reply was written
 //! to the socket, and is recorded in the request metrics every endpoint has.
-//! A reply to a session that stated a deadline is also counted as having met
-//! or missed it. The deadline is only measured: a late reply is still
+//! With a deadline configured, a reply is also counted as having met or
+//! missed it. The deadline is only measured: a late reply is still
 //! delivered.
 
 use std::sync::Arc;
@@ -66,16 +64,7 @@ struct RobotOpenPiQuery {
     model: Option<String>,
     /// Query form of [`HEADER_DYNAMO_SESSION_ID`].
     session_id: Option<String>,
-    /// Query form of [`HEADER_ACTION_DEADLINE_MS`]. Kept as text so that a
-    /// value that is not a number is ignored, as it is in the header, instead
-    /// of refusing the connection.
-    deadline_ms: Option<String>,
 }
-
-/// How long a reply may take, in milliseconds, for every request of the
-/// session. Measured, not enforced. A value that is not a positive whole
-/// number is ignored.
-pub const HEADER_ACTION_DEADLINE_MS: &str = "x-dynamo-action-deadline-ms";
 
 /// What a connection said about itself when it connected.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,15 +72,13 @@ struct Session {
     /// The caller's name for the session, or one made up for the connection.
     id: String,
     model: Option<String>,
+    /// How long a reply may take: the frontend's configured deadline.
+    /// Measured, not enforced.
     deadline: Option<Duration>,
 }
 
 impl Session {
-    fn new(
-        headers: &HeaderMap,
-        query: RobotOpenPiQuery,
-        default_deadline: Option<Duration>,
-    ) -> Self {
+    fn new(headers: &HeaderMap, query: RobotOpenPiQuery, deadline: Option<Duration>) -> Self {
         let header = |name: &str| {
             headers
                 .get(name)
@@ -103,12 +90,6 @@ impl Session {
             .map(str::to_string)
             .or(query.session_id.filter(|id| !id.is_empty()))
             .unwrap_or_else(|| format!("conn-{}", uuid::Uuid::new_v4()));
-        let millis = |value: &str| value.trim().parse::<u64>().ok().filter(|ms| *ms > 0);
-        let deadline = header(HEADER_ACTION_DEADLINE_MS)
-            .and_then(millis)
-            .or_else(|| query.deadline_ms.as_deref().and_then(millis))
-            .map(Duration::from_millis)
-            .or(default_deadline);
         Self {
             id,
             model: query.model,

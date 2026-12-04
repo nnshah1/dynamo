@@ -88,23 +88,17 @@ async def test_observations_are_requests_counted_against_the_deadline(
                     await robot.send_bytes(b"slow")
                     assert await robot.receive_bytes() == reply
 
-                # A client that states its own deadline overrides the frontend's.
-                async with client.ws_connect(route + "?deadline_ms=5000") as robot:
-                    await robot.receive_bytes()
-                    await robot.send_bytes(b"slow")
-                    assert await robot.receive_bytes() == reply
-
                 async with client.get(f"{base}/metrics") as response:
                     text = await response.text()
 
     deadline = _samples(text, "dynamo_frontend_request_deadline_total")
-    assert _one(deadline, 'endpoint="actions"', 'model="arm"', 'deadline="met"') == 2
+    assert _one(deadline, 'endpoint="actions"', 'model="arm"', 'deadline="met"') == 1
     assert _one(deadline, 'endpoint="actions"', 'model="arm"', 'deadline="missed"') == 1
 
     # The handshake is not a request; each observation is.
     requests_total = _samples(text, "dynamo_frontend_requests_total")
     assert (
         _one(requests_total, 'endpoint="actions"', 'model="arm"', 'status="success"')
-        == 3
+        == 2
     )
     assert _one(_samples(text, "dynamo_frontend_inflight_requests"), 'model="arm"') == 0
