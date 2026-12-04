@@ -81,6 +81,13 @@ async def test_observations_are_requests_counted_against_the_deadline(
         route = f"{base}/v1/realtime/robot/openpi"
         with frontend:
             async with asyncio.timeout(20):
+                # The policy is served once the frontend's probe has registered it.
+                while True:
+                    async with client.get(f"{base}/v1/models") as response:
+                        models = (await response.json())["data"]
+                    if any(model["id"] == "arm" for model in models):
+                        break
+                    await asyncio.sleep(0.05)
                 async with client.ws_connect(route) as robot:
                     assert await robot.receive_bytes() == metadata
                     await robot.send_bytes(b"fast")
