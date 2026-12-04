@@ -52,7 +52,7 @@ If the model is not available on Hugging Face, such as a private or customized m
 
 ### OpenPI Policy Server
 
-Each observation is counted as one request with `endpoint="actions"` in the frontend's [request metrics](../../../../reference/observability/metrics-catalog.mdx#frontend-metrics), measured from its arrival to the moment its reply is written to the client. Robot clients do not say how long a reply may take, so set it with `--action-deadline-ms` (`DYN_ACTION_DEADLINE_MS`): `dynamo_frontend_request_deadline_total` then counts each reply as `met` or `missed`. The deadline is measured, not enforced, and a client can override it for its session with the `x-dynamo-action-deadline-ms` header or `?deadline_ms=`. The request duration histogram's default buckets start at one second, so set `DYN_METRICS_REQUEST_DURATION_MIN` (for example `0.01`) to resolve sub-second replies.
+Each observation is counted as one request with `endpoint="actions"` in the frontend's [request metrics](../../../../reference/observability/metrics-catalog.mdx#frontend-metrics), measured from its arrival to the moment its reply is written to the client. Robot clients do not say how long a reply may take, so set it with `--action-deadline-ms` (`DYN_ACTION_DEADLINE_MS`): `dynamo_frontend_request_deadline_total` then counts each reply as `met` or `missed`. The deadline is measured, not enforced. One observation can state its own with a top-level number field `x-dynamo-action-deadline-ms` (milliseconds) in the observation map; the frame is relayed unchanged. The request duration histogram's default buckets start at one second, so set `DYN_METRICS_REQUEST_DURATION_MIN` (for example `0.01`) to resolve sub-second replies.
 
 ### KServe gRPC Frontend
 

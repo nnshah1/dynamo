@@ -427,7 +427,7 @@ async fn replies_are_counted_against_the_session_deadline() {
     assert_eq!(deadline_count(&requests.metrics, DEADLINE_MISSED), 1);
     assert_eq!(completed(&requests.metrics, "success", "none"), 2);
 
-    // A session that states no deadline is counted as neither.
+    // Without a deadline a reply is counted as neither.
     let requests = action_requests(None);
     requests.replied(requests.arrived(b""), None);
     assert_eq!(deadline_count(&requests.metrics, DEADLINE_MET), 0);
@@ -436,7 +436,7 @@ async fn replies_are_counted_against_the_session_deadline() {
 }
 
 #[test]
-fn session_id_and_deadline_come_from_headers_or_the_query() {
+fn session_id_comes_from_the_header_or_the_query_and_the_deadline_from_the_frontend() {
     let query = |raw: &str| -> RobotOpenPiQuery {
         let uri: axum::http::Uri = format!("http://frontend{}?{raw}", openpi::PATH)
             .parse()
@@ -451,51 +451,19 @@ fn session_id_and_deadline_come_from_headers_or_the_query() {
     assert_eq!(session.deadline, None);
 
     // What an OpenPI client can set: the URL.
-    let session = Session::new(&headers, query("session_id=robot-7&deadline_ms=500"), None);
+    let session = Session::new(&headers, query("session_id=robot-7"), None);
     assert_eq!(session.id, "robot-7");
-    assert_eq!(session.deadline, Some(Duration::from_millis(500)));
 
-    // Headers, as on other Dynamo requests, win over the query.
+    // The header, as on other Dynamo requests, wins over the query.
     headers.insert(HEADER_DYNAMO_SESSION_ID, "robot-9".parse().unwrap());
-    headers.insert(HEADER_ACTION_DEADLINE_MS, "250".parse().unwrap());
-    let session = Session::new(&headers, query("session_id=robot-7&deadline_ms=500"), None);
+    let session = Session::new(&headers, query("session_id=robot-7"), None);
     assert_eq!(session.id, "robot-9");
-    assert_eq!(session.deadline, Some(Duration::from_millis(250)));
 
-    // The frontend's configured deadline applies when the client states none,
-    // and a client's own deadline wins over it.
+    // The deadline is the frontend's; a connection cannot set its own.
     let configured = Some(Duration::from_millis(800));
     assert_eq!(
-        Session::new(&HeaderMap::new(), query(""), configured).deadline,
-        configured
-    );
-    assert_eq!(
-        Session::new(&HeaderMap::new(), query("deadline_ms=500"), configured).deadline,
-        Some(Duration::from_millis(500))
-    );
-
-    // A value that is not a positive whole number is ignored wherever it is,
-    // and does not hide a usable one.
-    let mut headers = HeaderMap::new();
-    headers.insert(HEADER_ACTION_DEADLINE_MS, "0".parse().unwrap());
-    assert_eq!(
         Session::new(&headers, query("deadline_ms=500"), configured).deadline,
-        Some(Duration::from_millis(500))
-    );
-    for raw in ["deadline_ms=abc", "deadline_ms=-1", "deadline_ms="] {
-        assert_eq!(
-            Session::new(&HeaderMap::new(), query(raw), configured).deadline,
-            configured,
-            "{raw}"
-        );
-    }
-
-    // A deadline that is not a positive number is no deadline.
-    headers.insert(HEADER_ACTION_DEADLINE_MS, "soon".parse().unwrap());
-    assert_eq!(Session::new(&headers, query(""), None).deadline, None);
-    assert_eq!(
-        Session::new(&HeaderMap::new(), query("deadline_ms=0"), None).deadline,
-        None
+        configured
     );
 }
 

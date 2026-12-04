@@ -8,25 +8,22 @@
 //! can select a model with `?model=<name>` or connect to the sole policy.
 
 //! Sessions and deadlines: a connection is one session. Like other Dynamo
-//! requests it may name itself with the `x-dynamo-session-id` header. How long
-//! a reply may take is configured on the frontend (`--action-deadline-ms`),
-//! because robot clients do not state one; a client that does, with
-//! `x-dynamo-action-deadline-ms`, overrides it for its session. An OpenPI
-//! client can only choose the URL it connects to, so both can also be given as
-//! query parameters (`session_id`, `deadline_ms`); a header wins.
+//! requests it may name itself with the `x-dynamo-session-id` header; an
+//! OpenPI client can only choose the URL it connects to, so the name can also
+//! be given as the `session_id` query parameter (the header wins). How long a
+//! reply may take is configured on the frontend (`--action-deadline-ms`).
 //!
 //! Metrics: each observation is one frontend request on the `actions`
 //! endpoint, from the moment it arrived to the moment its reply was written
 //! to the socket, and is recorded in the request metrics every endpoint has.
-//! One observation can state its own deadline as a top-level number field named
-//! like the header ([`FIELD_ACTION_DEADLINE_MS`]); the frame is relayed
-//! unchanged, so a scheduler behind the frontend sees the same value. A reply
-//! that is an error map in place of an action chunk is recorded as a failed
-//! request.
+//! One observation can state its own deadline as a top-level number field
+//! ([`FIELD_ACTION_DEADLINE_MS`]); the frame is relayed unchanged, so a
+//! scheduler behind the frontend sees the same value. A reply that is an error
+//! map in place of an action chunk is recorded as a failed request.
 //!
-//! A reply to a session that stated a deadline is also counted as having met
-//! or missed it. The deadline is only measured: a late reply is still
-//! delivered.
+//! A reply to a request that has a deadline, its own or the configured one, is
+//! also counted as having met or missed it. The deadline is only measured: a
+//! late reply is still delivered.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,22 +70,15 @@ struct RobotOpenPiQuery {
     model: Option<String>,
     /// Query form of [`HEADER_DYNAMO_SESSION_ID`].
     session_id: Option<String>,
-    /// Query form of [`HEADER_ACTION_DEADLINE_MS`]. Kept as text so that a
-    /// value that is not a number is ignored, as it is in the header, instead
-    /// of refusing the connection.
-    deadline_ms: Option<String>,
 }
 
-/// How long a reply may take, in milliseconds, for every request of the
-/// session. Measured, not enforced. A value that is not a positive whole
-/// number is ignored.
-pub const HEADER_ACTION_DEADLINE_MS: &str = "x-dynamo-action-deadline-ms";
-
-/// The same deadline stated for one request: a top-level number, in
-/// milliseconds, in the observation map. It overrides the session's deadline
+/// How long the reply to one observation may take: a top-level number, in
+/// milliseconds, in the observation map. It overrides the configured deadline
 /// for that observation and is relayed with it, so a scheduler behind the
-/// frontend can order and refuse work by it.
-pub const FIELD_ACTION_DEADLINE_MS: &str = HEADER_ACTION_DEADLINE_MS;
+/// frontend can order and refuse work by it. This is the only way a client
+/// states a deadline. Measured, not enforced; a value that is not a finite,
+/// non-negative number is ignored.
+pub const FIELD_ACTION_DEADLINE_MS: &str = "x-dynamo-action-deadline-ms";
 
 /// A policy that refuses a request replies with a map `{"type": "error",
 /// "error": <code>}` in place of an action chunk. These codes mean it had no
@@ -118,15 +108,13 @@ struct Session {
     /// The caller's name for the session, or one made up for the connection.
     id: String,
     model: Option<String>,
+    /// How long a reply may take: the frontend's configured deadline.
+    /// Measured, not enforced.
     deadline: Option<Duration>,
 }
 
 impl Session {
-    fn new(
-        headers: &HeaderMap,
-        query: RobotOpenPiQuery,
-        default_deadline: Option<Duration>,
-    ) -> Self {
+    fn new(headers: &HeaderMap, query: RobotOpenPiQuery, deadline: Option<Duration>) -> Self {
         let header = |name: &str| {
             headers
                 .get(name)
@@ -138,12 +126,6 @@ impl Session {
             .map(str::to_string)
             .or(query.session_id.filter(|id| !id.is_empty()))
             .unwrap_or_else(|| format!("conn-{}", uuid::Uuid::new_v4()));
-        let millis = |value: &str| value.trim().parse::<u64>().ok().filter(|ms| *ms > 0);
-        let deadline = header(HEADER_ACTION_DEADLINE_MS)
-            .and_then(millis)
-            .or_else(|| query.deadline_ms.as_deref().and_then(millis))
-            .map(Duration::from_millis)
-            .or(default_deadline);
         Self {
             id,
             model: query.model,
